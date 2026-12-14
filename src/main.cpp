@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 
+#include "appfile.h"
 #include "aws.h"
 #include "ca_certs.h"
 #include "http.h"
@@ -93,6 +94,7 @@ struct Options {
     // no MGS. For hosts where the official amazon-ssm-agent is the registered
     // SSM agent and haiku-mgmt-agent must not double-register the node.
     bool scan_only = false;
+    std::string application_file = appfile::kDefaultPath;
 };
 
 // Haiku boots at epoch 0 with no NTP client, so this is not optional in practice.
@@ -120,6 +122,8 @@ void usage() {
         "  --scan-only            run only the self-scan loop (no SSM registration, no\n"
         "                         polling, no Session Manager); for hosts where the\n"
         "                         official amazon-ssm-agent is the registered agent\n"
+        "  --application-file P   AWS:Application file the official agent uploads\n"
+        "                         (default /var/lib/haiku/inventory/application.json)\n"
         "  --foreground           log to stderr as well as the log file\n"
         "  --log-file PATH        default %s\n"
         "  --log-level L          debug|info|warn|error (default info)\n"
@@ -131,6 +135,9 @@ void usage() {
         "  patch scan|install [--no-report]\n"
         "                         run the Patch Manager operation now (pkgman-backed);\n"
         "                         --no-report skips the PutInventory compliance upload\n"
+        "  self-scan [--application-file PATH]\n"
+        "                         enumerate installed packages now and write the\n"
+        "                         AWS:Application file (scan only; no AWS call)\n"
         "  self-update --manifest URI [--restart]\n"
         "                         check the manifest now; install a newer version;\n"
         "                         with --restart, restart the launch_daemon service after\n",
@@ -645,23 +652,28 @@ int cmd_self_update(int argc, char** argv) {
     }
 }
 
-// The self-scan output target. Chosen per docs/patch-self-report.md (STEP 0).
-// PLACEHOLDER until STEP 0 lands: logs what would be submitted, submits nothing.
-class LogOnlySink : public selfscan::Sink {
-public:
-    bool submit(const std::vector<pkginv::Package>& packages, const std::string& capture_time,
-                size_t& bytes, std::string& detail) override {
-        bytes = 0;
-        detail = "log-only sink: " + std::to_string(packages.size()) + " package(s) at " +
-                 capture_time + " not submitted";
-        return true;
-    }
-    std::string describe() const override { return "log-only"; }
-};
+// The self-scan output target (docs/patch-self-report.md, path A): the
+// AWS:Application file the official amazon-ssm-agent reads and uploads.
+std::unique_ptr<selfscan::Sink> make_scan_sink(const std::string& application_file) {
+    return std::unique_ptr<selfscan::Sink>(new appfile::ApplicationFileSink(application_file));
+}
 
-std::unique_ptr<selfscan::Sink> make_scan_sink(Agent& agent) {
-    (void)agent;
-    return std::unique_ptr<selfscan::Sink>(new LogOnlySink());
+// `self-scan [--application-file PATH]`: one scan-only cycle now, then exit.
+// Local only: no AWS call, no clock or identity needed.
+int cmd_self_scan(int argc, char** argv) {
+    std::string path = appfile::kDefaultPath;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--application-file" && i + 1 < argc) { path = argv[++i]; continue; }
+        std::fprintf(stderr, "usage: %s self-scan [--application-file PATH]\n", kAgentName);
+        return 2;
+    }
+    logging::init("", logging::Warn, true);
+    pkginv::HaikuSource source;
+    appfile::ApplicationFileSink sink(path);
+    selfscan::CycleResult r = selfscan::run_cycle(source, sink, util::now_epoch());
+    std::printf("%s\n", selfscan::format_cycle_log(r, 0).c_str());
+    return r.ran && r.ok ? 0 : 1;
 }
 
 }  // namespace
@@ -669,6 +681,7 @@ std::unique_ptr<selfscan::Sink> make_scan_sink(Agent& agent) {
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "s3") == 0) return cmd_s3(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "patch") == 0) return cmd_patch(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "self-scan") == 0) return cmd_self_scan(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "self-update") == 0) return cmd_self_update(argc, argv);
 
     Options opt;
@@ -684,6 +697,7 @@ int main(int argc, char** argv) {
         if (a == "--update-manifest" && i + 1 < argc) { opt.update_manifest = argv[++i]; continue; }
         if (a == "--binary-path" && i + 1 < argc) { opt.binary_path = argv[++i]; continue; }
         if (a == "--scan-only") { opt.scan_only = true; continue; }
+        if (a == "--application-file" && i + 1 < argc) { opt.application_file = argv[++i]; continue; }
         if (a == "--patch-scan-interval" && i + 1 < argc) {
             std::string err;
             if (!selfscan::parse_interval(argv[++i], opt.patch_scan_interval, err)) {
@@ -761,7 +775,7 @@ int main(int argc, char** argv) {
         }
         logging::info("scan-only mode: no SSM registration, polling or Session Manager");
         pkginv::HaikuSource source;
-        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(agent);
+        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
         selfscan::LoopOptions lopt;
         lopt.interval_seconds = opt.patch_scan_interval;
         lopt.stop = &g_stop;
@@ -838,9 +852,9 @@ int main(int argc, char** argv) {
     // with pushed AWS-RunPatchBaseline documents.
     std::thread scan_thread;
     if (opt.patch_scan_interval > 0) {
-        scan_thread = std::thread([&agent, &opt]() {
+        scan_thread = std::thread([&opt]() {
             pkginv::HaikuSource source;
-            std::unique_ptr<selfscan::Sink> sink = make_scan_sink(agent);
+            std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
             selfscan::LoopOptions lopt;
             lopt.interval_seconds = opt.patch_scan_interval;
             lopt.stop = &g_stop;

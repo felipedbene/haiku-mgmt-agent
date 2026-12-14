@@ -1,5 +1,7 @@
 #include "pkginv.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <sstream>
 
@@ -13,6 +15,8 @@ namespace {
 // A full solver load on a slow volume is seconds; this is a hard ceiling.
 constexpr int kPkgmanTimeoutSeconds = 120;
 constexpr int kListTimeoutSeconds = 30;
+// ~250 header reads; each is milliseconds.
+constexpr int kMetaTimeoutSeconds = 300;
 // ~250 packages on a base image, ~60 bytes per table row; far above that.
 constexpr size_t kMaxCapture = 4 * 1024 * 1024;
 
@@ -112,6 +116,7 @@ std::vector<Package> parse_hpkg_filenames(const std::string& listing,
         if (first == std::string::npos || last == first) continue;  // need name-ver-arch
         Package p;
         p.location = location;
+        p.file_name = line;
         p.name = stem.substr(0, first);
         p.architecture = stem.substr(last + 1);
         split_revision(stem.substr(first + 1, last - first - 1), p.version, p.revision);
@@ -122,6 +127,60 @@ std::vector<Package> parse_hpkg_filenames(const std::string& listing,
     return out;
 }
 
+std::map<std::string, Meta> parse_package_info_dump(const std::string& dump) {
+    std::map<std::string, Meta> out;
+    Meta cur;
+    bool have = false;
+    auto flush = [&] {
+        if (have && !cur.name.empty() && !out.count(cur.name)) out[cur.name] = cur;
+        cur = Meta();
+        have = false;
+    };
+    for (const std::string& raw : util::split(dump, '\n')) {
+        if (util::starts_with(raw, "@@hpkg ")) {
+            flush();
+            cur.path = util::trim(raw.substr(7));
+            have = true;
+            continue;
+        }
+        // Only depth-1 attributes ("\tkey: value"); nested lines (provides,
+        // requires details) are indented further and ignored.
+        if (!have || raw.size() < 2 || raw[0] != '\t' || raw[1] == '\t') continue;
+        const size_t colon = raw.find(": ");
+        if (colon == std::string::npos) continue;
+        const std::string key = raw.substr(1, colon - 1);
+        std::string value = raw.substr(colon + 2);
+        if (!value.empty() && value.back() == '\r') value.pop_back();
+        std::string* dst = nullptr;
+        if (key == "name") dst = &cur.name;
+        else if (key == "version") dst = &cur.version;
+        else if (key == "architecture") dst = &cur.architecture;
+        else if (key == "vendor") dst = &cur.vendor;
+        else if (key == "packager") dst = &cur.packager;
+        else if (key == "summary") dst = &cur.summary;
+        else if (key == "URL") dst = &cur.url;
+        if (dst && dst->empty()) *dst = value;  // first URL wins
+    }
+    flush();
+    return out;
+}
+
+void enrich(std::vector<Package>& pkgs, const std::map<std::string, Meta>& meta) {
+    for (Package& p : pkgs) {
+        auto it = meta.find(p.name);
+        if (it == meta.end()) continue;
+        const Meta& m = it->second;
+        if (!m.version.empty() && m.version != p.full_version()) continue;
+        p.vendor = m.vendor;
+        p.packager = m.packager;
+        p.summary = m.summary;
+        p.url = m.url;
+        const size_t slash = m.path.rfind('/');
+        p.file_name = slash == std::string::npos ? m.path : m.path.substr(slash + 1);
+        if (p.architecture.empty()) p.architecture = m.architecture;
+    }
+}
+
 bool HaikuSource::list(std::vector<Package>& out, std::string& error) {
     out.clear();
     exec::Result r = exec::run_shell("pkgman search --installed-only --all --details",
@@ -130,6 +189,7 @@ bool HaikuSource::list(std::vector<Package>& out, std::string& error) {
         out = parse_pkgman_search_details(r.stdout_data);
         if (!out.empty()) {
             last_path_ = "pkgman";
+            add_metadata(out);
             return true;
         }
     }
@@ -154,7 +214,32 @@ bool HaikuSource::list(std::vector<Package>& out, std::string& error) {
         return false;
     }
     last_path_ = "hpkg-filenames";
+    add_metadata(out);
     return true;
+}
+
+void HaikuSource::add_metadata(std::vector<Package>& pkgs) {
+    // One shell, one `package list -i` per activated .hpkg: header-only reads,
+    // no transaction. Bounded by the timeout; on failure the records simply
+    // lack vendor/summary/url.
+    exec::Result r = exec::run_shell(
+        "for f in /boot/system/packages/*.hpkg /boot/home/config/packages/*.hpkg; do "
+        "[ -f \"$f\" ] || continue; echo \"@@hpkg $f\"; package list -i \"$f\" 2>/dev/null; "
+        "done",
+        kMetaTimeoutSeconds, "", kMaxCapture);
+    std::map<std::string, Meta> meta = parse_package_info_dump(r.stdout_data);
+    enrich(pkgs, meta);
+    size_t with_meta = 0;
+    for (Package& p : pkgs) {
+        if (p.file_name.empty()) continue;
+        with_meta++;
+        const char* dir = p.location == "home" ? "/boot/home/config/packages/"
+                                               : "/boot/system/packages/";
+        struct stat st {};
+        if (::stat((std::string(dir) + p.file_name).c_str(), &st) == 0)
+            p.installed_epoch = static_cast<int64_t>(st.st_mtime);
+    }
+    logging::logf(logging::Debug, "hpkg metadata for %zu/%zu package(s)", with_meta, pkgs.size());
 }
 
 }  // namespace pkginv

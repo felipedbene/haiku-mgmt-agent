@@ -10,6 +10,8 @@
 // solver query over the installed repositories, no transaction) and `ls`.
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -24,6 +26,11 @@ struct Package {
     std::string location;      // system | home
     std::string repository;    // origin repository when known, else ""
     std::string vendor;        // hpkg vendor when known, else ""
+    std::string packager;      // hpkg packager when known, else ""
+    std::string summary;       // hpkg summary when known, else ""
+    std::string url;           // first hpkg URL when known, else ""
+    std::string file_name;     // "openssl3-3.0.16-1-arm64.hpkg" when known
+    int64_t installed_epoch = 0;  // mtime of the activated .hpkg, 0 if unknown
 
     // "3.0.16-1": the string pkgman prints and the .hpkg filename carries.
     std::string full_version() const;
@@ -54,6 +61,22 @@ std::vector<Package> parse_pkgman_search_details(const std::string& output);
 std::vector<Package> parse_hpkg_filenames(const std::string& listing,
                                           const std::string& location);
 
+// hpkg metadata read from `package list -i <file>` (PackageInfoPrinter,
+// src/bin/package/PackageInfoPrinter.h:227-294: tab-indented "\tname: x",
+// "\tsummary:", "\tvendor:", "\tpackager:", "\tURL:", "\tversion:",
+// "\tarchitecture:"). The dump is a sequence of blocks, each introduced by a
+// line "@@hpkg <path>" that the enumeration script prints before each file.
+struct Meta {
+    std::string path;  // full path of the .hpkg
+    std::string name, version, architecture, vendor, packager, summary, url;
+};
+// Keyed by package name (first block wins; a name is activated once per location).
+std::map<std::string, Meta> parse_package_info_dump(const std::string& dump);
+
+// Fills vendor/packager/summary/url/file_name (and architecture when empty)
+// from `meta` for packages whose name and full version match.
+void enrich(std::vector<Package>& pkgs, const std::map<std::string, Meta>& meta);
+
 // ---- the enumeration interface ----
 
 class Source {
@@ -75,6 +98,7 @@ public:
     std::string describe() const override { return last_path_; }
 
 private:
+    void add_metadata(std::vector<Package>& pkgs);
     std::string last_path_ = "none";
 };
 

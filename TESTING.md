@@ -1,5 +1,19 @@
 # Testing — haiku-mgmt-agent
 
+## Patch self-report (`feature/patch-self-report`) — host-validated, live gates PENDING
+
+Host: `make check` 712/712 (enumerator parsers, hpkg metadata join, interval
+parsing, AWS:Application mapping incl. unicode/missing fields/empty list,
+atomic write, patch-mutex skip and hold-across-write). Design:
+`docs/patch-self-report.md`.
+
+| Gate | Result |
+|---|---|
+| `self-scan` on Haiku arm64 writes `/var/lib/haiku/inventory/application.json` with real packages | PENDING |
+| Official agent (port with `"Haiku"` in the file-platform list) uploads it: `list-inventory-entries --type-name AWS:Application` non-zero, fresh CaptureTime | PENDING |
+| Mirador OS_PATCHING RESOURCE_NOT_REPORTING clears at +24h/+48h | PENDING |
+| Package versions unchanged before/after (scan only) | PENDING |
+
 ## Phase 3 (v0.4.0, `phase3-patch-manager`) — host-validated, live gates PENDING
 
 **Date:** 2026-08-29. Host-side: 209/209 unit checks pass (`make check`),

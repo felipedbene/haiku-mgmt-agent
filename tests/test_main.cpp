@@ -3,13 +3,18 @@
 // Deliberately dependency-free: no gtest on the build host, and certainly none
 // on the target. Run with `make check`.
 
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <fstream>
+#include <sstream>
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
 
+#include "appfile.h"
 #include "aws.h"
 #include "exec.h"
 #include "json.h"
@@ -956,6 +961,205 @@ void test_selfscan_cycle() {
     check(r.ran && !r.ok, "sink failure reported");
 }
 
+void test_pkginv_metadata() {
+    std::printf("pkginv: package list -i metadata + enrich\n");
+    const std::string dump =
+        "@@hpkg /boot/system/packages/openssl3-3.0.16-1-arm64.hpkg\n"
+        "\tname: openssl3\n"
+        "\tsummary: Secure Socket Layer toolkit\n"
+        "\tdescription: long text\n"
+        "\tvendor: Haiku Project\n"
+        "\tpackager: Somebody <x@example.org>\n"
+        "\tarchitecture: arm64\n"
+        "\tversion: 3.0.16-1\n"
+        "\tURL: https://www.openssl.org/\n"
+        "\tURL: https://second.example/\n"
+        "\tprovides: openssl3 = 3.0.16\n"
+        "\t\tcompat: nested line ignored\n"
+        "@@hpkg /boot/system/packages/nano-8.2-1-arm64.hpkg\n"
+        "\tname: nano\n"
+        "\tversion: 8.2-1\n"
+        "\tpackager: Packager Only\n"
+        "@@hpkg /boot/system/packages/broken.hpkg\n";  // package list failed: no name
+    std::map<std::string, pkginv::Meta> meta = pkginv::parse_package_info_dump(dump);
+    check(meta.size() == 2, "two blocks with names, got " + std::to_string(meta.size()));
+    check_eq(meta["openssl3"].vendor, "Haiku Project", "vendor");
+    check_eq(meta["openssl3"].url, "https://www.openssl.org/", "first URL wins");
+    check_eq(meta["openssl3"].summary, "Secure Socket Layer toolkit", "summary");
+
+    std::vector<pkginv::Package> pkgs = pkginv::parse_pkgman_search_details(
+        "<system>  openssl3  3.0.16-1  arm64\n"
+        "<system>  nano      8.2-1     arm64\n"
+        "<system>  zlib      1.3.1-2   arm64\n");
+    // Version mismatch must not borrow metadata from a different build.
+    meta["zlib"] = pkginv::Meta{"/boot/system/packages/zlib-1.3-1-arm64.hpkg", "zlib", "1.3-1",
+                                "arm64", "V", "", "", ""};
+    pkginv::enrich(pkgs, meta);
+    check(pkgs.size() == 3, "three packages");
+    if (pkgs.size() == 3) {
+        check_eq(pkgs[1].file_name, "openssl3-3.0.16-1-arm64.hpkg", "file name from meta path");
+        check_eq(pkgs[1].vendor, "Haiku Project", "vendor joined");
+        check_eq(pkgs[0].packager, "Packager Only", "packager joined");
+        check(pkgs[2].vendor.empty() && pkgs[2].file_name.empty(),
+              "mismatched version not enriched");
+    }
+}
+
+void test_appfile_mapping() {
+    std::printf("appfile: AWS:Application mapping (table-driven)\n");
+    struct Case {
+        const char* what;
+        pkginv::Package in;
+        std::map<std::string, std::string> want;
+    };
+    auto pkg = [](const char* n, const char* v, const char* r, const char* a, const char* vendor,
+                  const char* packager, const char* file, int64_t t, const char* summary,
+                  const char* url) {
+        pkginv::Package p;
+        p.name = n; p.version = v; p.revision = r; p.architecture = a; p.vendor = vendor;
+        p.packager = packager; p.file_name = file; p.installed_epoch = t; p.summary = summary;
+        p.url = url; p.location = "system";
+        return p;
+    };
+    const std::vector<Case> cases = {
+        {"fully populated",
+         pkg("openssl3", "3.0.16", "1", "arm64", "Haiku Project", "P", "openssl3-3.0.16-1-arm64.hpkg",
+             1765728000, "SSL toolkit", "https://www.openssl.org/"),
+         {{"Name", "openssl3"}, {"Version", "3.0.16"}, {"Release", "1"}, {"Epoch", "0"},
+          {"Publisher", "Haiku Project"}, {"Architecture", "arm64"},
+          {"ApplicationType", "Unspecified"}, {"InstalledTime", "2025-12-14T16:00:00Z"},
+          {"URL", "https://www.openssl.org/"}, {"Summary", "SSL toolkit"},
+          {"PackageId", "openssl3-3.0.16-1-arm64.hpkg"}}},
+        {"missing metadata: packager fallback empty, synthesized PackageId, no time",
+         pkg("ca_root_certificates", "2024_07_02", "1", "any", "", "", "", 0, "", ""),
+         {{"Publisher", ""}, {"InstalledTime", ""}, {"URL", ""}, {"Summary", ""},
+          {"PackageId", "ca_root_certificates-2024_07_02-1-any.hpkg"}, {"Architecture", "any"}}},
+        {"no revision, packager as publisher",
+         pkg("tool", "2.0", "", "arm64", "", "Packager Only", "", 0, "", ""),
+         {{"Version", "2.0"}, {"Release", ""}, {"Publisher", "Packager Only"},
+          {"PackageId", "tool-2.0-arm64.hpkg"}}},
+        {"prerelease version",
+         pkg("haiku", "r1~beta6_hrev60011", "1", "arm64", "Haiku Project", "", "", 0, "", ""),
+         {{"Version", "r1~beta6_hrev60011"}, {"Release", "1"}}},
+        {"unicode summary and vendor pass through",
+         pkg("fonts", "1.0", "3", "any", "Équipe Haïku", "", "", 0, "日本語フォント \"quoted\"", ""),
+         {{"Publisher", "Équipe Haïku"}, {"Summary", "日本語フォント \"quoted\""}}},
+    };
+    const char* fields[] = {"Name", "Publisher", "Version", "Release", "Epoch", "InstalledTime",
+                            "ApplicationType", "Architecture", "URL", "Summary", "PackageId"};
+    for (const Case& c : cases) {
+        json::Value o = appfile::application_data(c.in);
+        check(o.object.size() == 11, std::string(c.what) + ": 11 fields");
+        for (const char* f : fields) {
+            const json::Value* v = o.find(f);
+            check(v && v->is_str(), std::string(c.what) + ": " + f + " present as string");
+        }
+        for (const auto& kv : c.want) check_eq(o.str_at(kv.first), kv.second,
+                                               std::string(c.what) + ": " + kv.first);
+        // Round trip through the serializer (what the Go agent unmarshals).
+        std::string err;
+        json::Value back = json::parse(appfile::render({c.in}), &err);
+        check(err.empty(), std::string(c.what) + ": render parses: " + err);
+        const json::Value* content = back.find("Content");
+        check(content && content->is_arr() && content->array.size() == 1,
+              std::string(c.what) + ": one Content entry");
+        if (content && content->array.size() == 1)
+            for (const auto& kv : c.want)
+                check_eq(content->array[0].str_at(kv.first), kv.second,
+                         std::string(c.what) + ": round-trip " + kv.first);
+    }
+    check_eq(appfile::render({}), "{\"Content\":[]}", "empty list renders {\"Content\":[]}");
+    // Raw UTF-8 bytes are emitted unescaped (valid JSON; Go reads UTF-8).
+    const std::string out = appfile::render({cases[4].in});
+    check(out.find("Équipe Haïku") != std::string::npos, "UTF-8 bytes preserved in output");
+    check(out.find("\\\"quoted\\\"") != std::string::npos, "quotes escaped");
+}
+
+std::string slurp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void test_appfile_atomic_write() {
+    std::printf("appfile: atomic write\n");
+    char tmpl[] = "/tmp/hma-appfile-XXXXXX";
+    const char* base = ::mkdtemp(tmpl);
+    check(base != nullptr, "mkdtemp");
+    if (!base) return;
+    const std::string root = base;
+    const std::string path = root + "/var/lib/haiku/inventory/application.json";
+    std::string err;
+
+    const mode_t old = ::umask(077);  // must not leak into the result
+    check(appfile::write_atomic(path, "{\"Content\":[]}", err), "first write: " + err);
+    ::umask(old);
+    check_eq(slurp(path), "{\"Content\":[]}", "content written");
+    struct stat st {};
+    check(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0644, "file mode 0644");
+    check(::stat((root + "/var/lib/haiku/inventory").c_str(), &st) == 0 && S_ISDIR(st.st_mode),
+          "missing directories created");
+
+    check(appfile::write_atomic(path, "{\"Content\":[1]}", err), "overwrite: " + err);
+    check_eq(slurp(path), "{\"Content\":[1]}", "replaced, not appended");
+    const std::string tmpname = root + "/var/lib/haiku/inventory/.application.json.tmp." +
+                                std::to_string(::getpid());
+    check(::access(tmpname.c_str(), F_OK) != 0, "temp file renamed away");
+
+    // Failure leaves the old file intact: parent path component is a file.
+    const std::string blocker = root + "/blocker";
+    appfile::write_atomic(blocker, "x", err);
+    err.clear();
+    check(!appfile::write_atomic(blocker + "/sub/application.json", "y", err) && !err.empty(),
+          "write under a non-directory fails with an error");
+    check_eq(slurp(path), "{\"Content\":[1]}", "existing file untouched by unrelated failure");
+
+    // Sink end to end.
+    appfile::ApplicationFileSink sink(path);
+    size_t bytes = 0;
+    std::string detail;
+    pkginv::Package p;
+    p.name = "zlib"; p.version = "1.3.1"; p.revision = "2"; p.architecture = "arm64";
+    check(sink.submit({p}, "2026-12-14T16:00:00Z", bytes, detail), "sink submit: " + detail);
+    const std::string body = slurp(path);
+    check(bytes == body.size() && body.find("\"Name\":\"zlib\"") != std::string::npos,
+          "sink wrote rendered content, bytes match");
+
+    std::system(("rm -rf " + root).c_str());
+}
+
+class MutexProbeSink : public selfscan::Sink {
+public:
+    bool held_during_submit = false;
+    bool submit(const std::vector<pkginv::Package>&, const std::string&, size_t& bytes,
+                std::string& detail) override {
+        // Probe from another thread: try_lock on a mutex the caller owns is UB.
+        bool locked_elsewhere = false;
+        std::thread t([&] {
+            std::unique_lock<std::mutex> l(patch::state_mutex(), std::try_to_lock);
+            locked_elsewhere = !l.owns_lock();
+        });
+        t.join();
+        held_during_submit = locked_elsewhere;
+        bytes = 0;
+        detail = "probe";
+        return true;
+    }
+    std::string describe() const override { return "probe"; }
+};
+
+void test_selfscan_holds_mutex_for_write() {
+    std::printf("selfscan: patch mutex held across the file write\n");
+    pkginv::StaticSource src({});
+    MutexProbeSink sink;
+    selfscan::CycleResult r = selfscan::run_cycle(src, sink, 1765728000);
+    check(r.ran && r.ok, "cycle ran");
+    check(sink.held_during_submit, "state_mutex held while the sink writes");
+    std::unique_lock<std::mutex> l(patch::state_mutex(), std::try_to_lock);
+    check(l.owns_lock(), "released after the cycle");
+}
+
 int main() {
     // Keep the expected warnings (timeouts, unsupported plugins) out of the way.
     logging::init("", logging::Error, true);
@@ -989,6 +1193,10 @@ int main() {
     test_pkginv_hpkg_filenames();
     test_selfscan_interval();
     test_selfscan_cycle();
+    test_pkginv_metadata();
+    test_appfile_mapping();
+    test_appfile_atomic_write();
+    test_selfscan_holds_mutex_for_write();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

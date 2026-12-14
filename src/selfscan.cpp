@@ -59,10 +59,9 @@ CycleResult run_cycle(pkginv::Source& source, Sink& sink, int64_t now) {
     }
     r.source = source.describe();
     r.packages = pkgs.size();
-    // The sink only reads `pkgs`; release pkgman before any network I/O so a
-    // pushed patch document is not held up by a slow upload.
-    lock.unlock();
-
+    // The sink runs with the mutex still held: the output (a local file the
+    // official agent ships) is part of the shared patch state, and writing it
+    // is bounded and fast. Sinks must not take state_mutex() themselves.
     r.ok = sink.submit(pkgs, util::iso8601_seconds(now), r.bytes, r.detail);
     return r;
 }

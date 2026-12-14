@@ -51,7 +51,7 @@ struct CycleResult {
 };
 
 // One cycle: try-lock the patch mutex (skip if a patch document is running),
-// enumerate, submit. Never blocks on the mutex. `now` is injectable for tests.
+// enumerate, submit -- all with the mutex held. Never blocks on the mutex. `now` is injectable for tests.
 CycleResult run_cycle(pkginv::Source& source, Sink& sink, int64_t now);
 
 // Structured one-line log record for a cycle (key=value pairs).

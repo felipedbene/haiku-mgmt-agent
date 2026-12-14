@@ -1,8 +1,10 @@
 # Patch self-report (clearing PVRE OS_PATCHING RESOURCE_NOT_REPORTING)
 
-Status: **enumerator, interval flag and scan loop built; output path BLOCKED on a
-decision** (see "Open decision"). Nothing in this feature installs or updates a
-package: it only reads pkgman state.
+Status: **path A implemented** (approved 2026-12-14): haiku-mgmt-agent writes
+the `AWS:Application` file, the official amazon-ssm-agent (Haiku port with
+`"Haiku"` added to `inventoryApplicationFileSupportedPlatforms`, changed in
+Haiku-Graviton separately) uploads it. Nothing in this feature installs or
+updates a package: it only reads pkgman state.
 
 ## Problem
 
@@ -58,19 +60,46 @@ Consequences for this feature:
 On Haiku the port reports `PlatformName = "Haiku"` (port patch, `platform_haiku_details.go`),
 so path A's file is `/var/lib/haiku/inventory/application.json`.
 
-## Open decision (why the output sink is not written yet)
+## Decision: path A
 
 The spec's two preferred output paths (PutInventory of `AWS:Application`, or a
 `Custom:*` file drop) cannot reach the type PVRE reads without a second
-uploader. Path A keeps "the feature generates, the official agent ships", but it
-needs a change outside this repo. Until that is decided, `main.cpp` wires a
-`LogOnlySink` that logs what a cycle would submit and submits nothing.
+uploader. Path A keeps "the feature generates, the official agent ships".
 
-If path A is chosen, the remaining work here is small: an `ApplicationData`
-mapper (`Name`, `Version`, `Release` = hpkg revision, `Architecture`,
-`Publisher` = vendor/repository, `ApplicationType`, `PackageId` =
-`name-version-revision-arch.hpkg`) and an atomic writer (tmp + rename) for
-`/var/lib/haiku/inventory/application.json`, plus table-driven tests.
+### Output file
+
+Default `/var/lib/haiku/inventory/application.json`, overridable with
+`--application-file PATH` (daemon and `self-scan`), in case `/var/lib` resolves
+elsewhere on DeBeOS. Format is what `getInventoryApplicationFileData`
+unmarshals: `{"Content":[ApplicationData...]}`. Every entry carries all eleven
+`model.ApplicationData` fields as strings:
+
+| Field | Source |
+|---|---|
+| Name | hpkg name |
+| Version | hpkg version without the revision (`3.0.16-1` -> `3.0.16`) |
+| Release | hpkg revision (`1`), `""` if none |
+| Epoch | `"0"` (hpkg has no epoch; rpm reports `0` for none) |
+| Publisher | hpkg `vendor`, else `packager`, else `""` |
+| Architecture | hpkg architecture (`arm64`, `any`, ...) |
+| ApplicationType | `"Unspecified"` (as rpm reports an empty group) |
+| InstalledTime | RFC 3339 UTC mtime of the activated `.hpkg`, `""` if unknown |
+| URL, Summary | first hpkg `URL`, `summary` |
+| PackageId | the `.hpkg` file name (synthesized `name-version-revision-arch.hpkg` if unknown) |
+
+Vendor/packager/summary/URL come from one `package list -i <file>` per
+activated `.hpkg` (PackageInfoPrinter output), joined to the pkgman list by
+name and exact version; a failure there only leaves those fields empty.
+An empty enumeration still writes `{"Content":[]}`.
+
+The write is atomic: parent created `0755` if missing, `.<name>.tmp.<pid>` in
+the same directory, `fchmod 0644`, `fsync`, `rename`, `fsync` of the directory.
+The whole cycle (enumerate + write) runs under `patch::state_mutex()`; a cycle
+that finds it held by a pushed patch document skips and retries in 5 minutes.
+
+On-box one-shot: `haiku-mgmt-agent self-scan [--application-file PATH]` (no
+AWS call). The official agent picks the file up on its next PVRE association
+run (hourly).
 
 ## What is built
 

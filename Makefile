@@ -18,7 +18,7 @@ CXX         := $(CT)/bin/$(CROSS)-g++
 STRIP       := $(CT)/bin/$(CROSS)-strip
 
 SRC         := src/json.cpp src/util.cpp src/log.cpp src/http.cpp src/aws.cpp \
-               src/s3.cpp src/selfupdate.cpp src/patch.cpp src/pkginv.cpp src/selfscan.cpp \
+               src/s3.cpp src/selfupdate.cpp src/patch.cpp src/pkginv.cpp src/selfscan.cpp src/appfile.cpp \
                src/websocket.cpp src/mgs.cpp src/session.cpp \
                src/exec.cpp src/runner.cpp src/timesync.cpp src/main.cpp
 OBJ         := $(patsubst src/%.cpp,build/%.o,$(SRC))
@@ -52,7 +52,7 @@ strip: $(BIN)
 HOST_CXX      ?= g++
 HOST_MBEDTLS  ?= /usr
 TEST_SRC      := tests/test_main.cpp src/json.cpp src/util.cpp src/log.cpp src/runner.cpp \
-                 src/exec.cpp src/aws.cpp src/http.cpp src/s3.cpp src/patch.cpp src/pkginv.cpp src/selfscan.cpp \
+                 src/exec.cpp src/aws.cpp src/http.cpp src/s3.cpp src/patch.cpp src/pkginv.cpp src/selfscan.cpp src/appfile.cpp \
                  src/websocket.cpp src/mgs.cpp src/session.cpp
 check:
 	@mkdir -p build
