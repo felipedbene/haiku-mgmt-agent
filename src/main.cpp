@@ -30,14 +30,17 @@
 #include <string>
 #include <thread>
 
+#include "appfile.h"
 #include "aws.h"
 #include "ca_certs.h"
 #include "http.h"
 #include "json.h"
 #include "log.h"
 #include "patch.h"
+#include "pkginv.h"
 #include "runner.h"
 #include "s3.h"
+#include "selfscan.h"
 #include "selfupdate.h"
 #include "session.h"
 #include "timesync.h"
@@ -67,6 +70,9 @@ const char* kSendCommandTopic = "aws.ssm.sendCommand";
 const char* kCancelCommandTopic = "aws.ssm.cancelCommand";
 
 std::atomic<bool> g_stop{false};
+// Flipped by the first successful UpdateInstanceInformation: the startup
+// self-scan waits for the node to be registered.
+std::atomic<bool> g_registered{false};
 
 void on_signal(int sig) {
     g_stop.store(true);
@@ -83,6 +89,12 @@ struct Options {
     bool session_manager = true;  // open the MGS control channel for Session Manager
     std::string update_manifest;  // empty => no self-update polling
     std::string binary_path = kDefaultBinaryPath;
+    int64_t patch_scan_interval = selfscan::kDefaultIntervalSeconds;
+    // Run only the self-scan loop: no UpdateInstanceInformation, no MDS poll,
+    // no MGS. For hosts where the official amazon-ssm-agent is the registered
+    // SSM agent and haiku-mgmt-agent must not double-register the node.
+    bool scan_only = false;
+    std::string application_file = appfile::kDefaultPath;
 };
 
 // Haiku boots at epoch 0 with no NTP client, so this is not optional in practice.
@@ -104,6 +116,14 @@ void usage() {
         "                         self-update when it names a newer version\n"
         "  --binary-path PATH     where a raw-binary self-update swaps the executable\n"
         "                         (default %s)\n"
+        "  --patch-scan-interval I  autonomous scan-only package/patch self-report:\n"
+        "                         daily (default), hourly, off, <seconds>, or Nm/Nh/Nd\n"
+        "                         (min 300s); first scan right after registration\n"
+        "  --scan-only            run only the self-scan loop (no SSM registration, no\n"
+        "                         polling, no Session Manager); for hosts where the\n"
+        "                         official amazon-ssm-agent is the registered agent\n"
+        "  --application-file P   AWS:Application file the official agent uploads\n"
+        "                         (default /var/lib/haiku/inventory/application.json)\n"
         "  --foreground           log to stderr as well as the log file\n"
         "  --log-file PATH        default %s\n"
         "  --log-level L          debug|info|warn|error (default info)\n"
@@ -115,6 +135,9 @@ void usage() {
         "  patch scan|install [--no-report]\n"
         "                         run the Patch Manager operation now (pkgman-backed);\n"
         "                         --no-report skips the PutInventory compliance upload\n"
+        "  self-scan [--application-file PATH]\n"
+        "                         enumerate installed packages now and write the\n"
+        "                         AWS:Application file (scan only; no AWS call)\n"
         "  self-update --manifest URI [--restart]\n"
         "                         check the manifest now; install a newer version;\n"
         "                         with --restart, restart the launch_daemon service after\n",
@@ -468,6 +491,7 @@ struct Agent {
             return false;
         }
         logging::debug("UpdateInstanceInformation ok");
+        if (!g_registered.exchange(true)) logging::info("node registered (first health ping ok)");
         return true;
     }
 };
@@ -628,11 +652,36 @@ int cmd_self_update(int argc, char** argv) {
     }
 }
 
+// The self-scan output target (docs/patch-self-report.md, path A): the
+// AWS:Application file the official amazon-ssm-agent reads and uploads.
+std::unique_ptr<selfscan::Sink> make_scan_sink(const std::string& application_file) {
+    return std::unique_ptr<selfscan::Sink>(new appfile::ApplicationFileSink(application_file));
+}
+
+// `self-scan [--application-file PATH]`: one scan-only cycle now, then exit.
+// Local only: no AWS call, no clock or identity needed.
+int cmd_self_scan(int argc, char** argv) {
+    std::string path = appfile::kDefaultPath;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--application-file" && i + 1 < argc) { path = argv[++i]; continue; }
+        std::fprintf(stderr, "usage: %s self-scan [--application-file PATH]\n", kAgentName);
+        return 2;
+    }
+    logging::init("", logging::Warn, true);
+    pkginv::HaikuSource source;
+    appfile::ApplicationFileSink sink(path);
+    selfscan::CycleResult r = selfscan::run_cycle(source, sink, util::now_epoch());
+    std::printf("%s\n", selfscan::format_cycle_log(r, 0).c_str());
+    return r.ran && r.ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "s3") == 0) return cmd_s3(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "patch") == 0) return cmd_patch(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "self-scan") == 0) return cmd_self_scan(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "self-update") == 0) return cmd_self_update(argc, argv);
 
     Options opt;
@@ -647,6 +696,16 @@ int main(int argc, char** argv) {
         if (a == "--no-session-manager") { opt.session_manager = false; continue; }
         if (a == "--update-manifest" && i + 1 < argc) { opt.update_manifest = argv[++i]; continue; }
         if (a == "--binary-path" && i + 1 < argc) { opt.binary_path = argv[++i]; continue; }
+        if (a == "--scan-only") { opt.scan_only = true; continue; }
+        if (a == "--application-file" && i + 1 < argc) { opt.application_file = argv[++i]; continue; }
+        if (a == "--patch-scan-interval" && i + 1 < argc) {
+            std::string err;
+            if (!selfscan::parse_interval(argv[++i], opt.patch_scan_interval, err)) {
+                std::fprintf(stderr, "--patch-scan-interval: %s\n", err.c_str());
+                return 2;
+            }
+            continue;
+        }
         if (a == "--log-file" && i + 1 < argc) { opt.log_path = argv[++i]; continue; }
         if (a == "--log-level" && i + 1 < argc) {
             std::string l = argv[++i];
@@ -675,6 +734,32 @@ int main(int argc, char** argv) {
     Agent agent;
     aws::CredentialProvider provider(&agent.imds);
     agent.creds = &provider;
+
+    // Scan-only (beside the official amazon-ssm-agent): purely local work, so
+    // no IMDS retry loop, no clock change under the other agent, and no exit
+    // when IMDS is unreachable. One quick identity read, for logs only.
+    if (opt.scan_only) {
+        if (opt.patch_scan_interval <= 0) {
+            logging::error("--scan-only with --patch-scan-interval off has nothing to do");
+            return 2;
+        }
+        aws::InstanceIdentity sid;
+        const bool have_id = agent.imds.identity(sid);
+        logging::logf(logging::Info,
+                      "scan-only mode (instance=%s): no SSM registration, polling or Session "
+                      "Manager; writing %s",
+                      have_id ? sid.instance_id.c_str() : "unknown (IMDS unreachable)",
+                      opt.application_file.c_str());
+        pkginv::HaikuSource source;
+        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
+        selfscan::LoopOptions lopt;
+        lopt.interval_seconds = opt.patch_scan_interval;
+        lopt.stop = &g_stop;
+        lopt.registered = nullptr;  // the official agent owns registration
+        selfscan::run_loop(source, *sink, lopt);
+        logging::logf(logging::Info, "%s stopped", kAgentName);
+        return 0;
+    }
 
     // At boot, launch_daemon may start us before the network is configured, so
     // retry rather than exiting and relying on the service restart loop.
@@ -771,6 +856,22 @@ int main(int argc, char** argv) {
         });
     }
 
+    // Patch self-report: scan-only, startup scan after the first successful
+    // health ping, then every --patch-scan-interval. Shares patch::state_mutex
+    // with pushed AWS-RunPatchBaseline documents.
+    std::thread scan_thread;
+    if (opt.patch_scan_interval > 0) {
+        scan_thread = std::thread([&opt]() {
+            pkginv::HaikuSource source;
+            std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
+            selfscan::LoopOptions lopt;
+            lopt.interval_seconds = opt.patch_scan_interval;
+            lopt.stop = &g_stop;
+            lopt.registered = &g_registered;
+            selfscan::run_loop(source, *sink, lopt);
+        });
+    }
+
     // F6: Session Manager. The control channel lives on its own thread and
     // reconnects with backoff, mirroring the MDS poll loop's resilience. Each
     // interactive session forks a pty-backed /bin/sh inside session::run.
@@ -819,6 +920,7 @@ int main(int argc, char** argv) {
         logging::warn("in-flight commands did not finish within the drain window");
     health.join();
     if (updater.joinable()) updater.join();
+    if (scan_thread.joinable()) scan_thread.join();
     if (session_thread.joinable()) session_thread.join();
     logging::logf(logging::Info, "%s stopped", kAgentName);
     return 0;

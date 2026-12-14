@@ -1,0 +1,30 @@
+# launch_daemon job for haiku-mgmt-agent in --scan-only mode: the patch
+# self-report scanner on a host where the OFFICIAL amazon-ssm-agent is the
+# registered SSM agent (docs/patch-self-report.md, "Running beside the official
+# amazon-ssm-agent"). It only enumerates installed packages and rewrites
+# /var/lib/haiku/inventory/application.json; the official agent uploads it.
+# No SSM registration, no MDS polling, no Session Manager, no AWS API calls.
+#
+# Separate signature from x-vnd.haiku-mgmt-agent, so it never collides with
+# the full agent's job. Do NOT install both on one host: the full agent would
+# double-register the node next to the official agent.
+#
+# "service" so launch_daemon restarts it if it dies and starts it on every
+# boot (survives reboots during a multi-day check); "legacy" because it is a
+# POSIX daemon. Same placement and reasoning as the sibling haiku-mgmt-agent
+# job file.
+#
+# Install (non-packaged binary at /boot/system/non-packaged/bin):
+#   cp haiku-mgmt-agent-scan-only /boot/system/settings/launch/haiku-mgmt-agent-scan-only
+#   sync
+#   launch_roster start x-vnd.haiku-mgmt-agent-scan-only   # or reboot
+# Remove:
+#   launch_roster stop x-vnd.haiku-mgmt-agent-scan-only
+#   rm /boot/system/settings/launch/haiku-mgmt-agent-scan-only
+#   rm -f /var/lib/haiku/inventory/application.json   # optional: stop reporting
+#   sync
+
+service x-vnd.haiku-mgmt-agent-scan-only {
+	launch /boot/system/non-packaged/bin/haiku-mgmt-agent --scan-only
+	legacy
+}
