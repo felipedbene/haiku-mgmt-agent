@@ -1,0 +1,98 @@
+// pkginv.h -- installed-package enumeration for Haiku (patch self-report).
+//
+// SSM's stock software-inventory gatherer reads dpkg/rpm, so on Haiku it
+// enumerates zero packages and PVRE sees a host that "does not report"
+// (docs/patch-self-report.md). This module lists what pkgman actually has
+// activated, behind a small interface so the mapping to the SSM inventory
+// schema is testable on the build host with canned pkgman output.
+//
+// Read-only by construction: the only commands run are `pkgman search` (a
+// solver query over the installed repositories, no transaction) and `ls`.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace pkginv {
+
+// One activated package, as packagefs sees it.
+struct Package {
+    std::string name;          // openssl3
+    std::string version;       // 3.0.16  (BPackageVersion without the revision)
+    std::string revision;      // 1       ("" when the version has none)
+    std::string architecture;  // arm64 | any | source
+    std::string location;      // system | home
+    std::string repository;    // origin repository when known, else ""
+    std::string vendor;        // hpkg vendor when known, else ""
+
+    // "3.0.16-1": the string pkgman prints and the .hpkg filename carries.
+    std::string full_version() const;
+};
+
+// ---- pure helpers, host-testable (make check) ----
+
+// Splits a BPackageVersion string at its revision: BPackageVersion::ToString
+// (src/kits/package/PackageVersion.cpp:125) emits
+// major[.minor[.micro]][~prerelease][-revision], and no other component may
+// contain '-', so the last '-' (if any) starts the revision.
+void split_revision(const std::string& full, std::string& version, std::string& revision);
+
+// Parses `pkgman search --installed-only --all --details`. That command prints
+// a TextTable (src/kits/shared/TextTable.cpp:231) with the columns
+// Repository / Name / Version / Arch (src/bin/pkgman/command_search.cpp:345),
+// a dash rule under the header, cells separated by two spaces and padded.
+// Installed rows carry the repository "<system>" or "<home>". None of the
+// four fields can contain whitespace, so rows split on whitespace. The header,
+// the rule, "No matching packages found." and anything unrecognized are
+// skipped. Output is sorted by (location, name) and de-duplicated.
+std::vector<Package> parse_pkgman_search_details(const std::string& output);
+
+// Fallback when pkgman is unusable: parses a newline-separated listing of
+// .hpkg file names ("openssl3-3.0.16-1-arm64.hpkg") from one packages
+// directory. Haiku's naming convention is name-version-revision-arch.hpkg;
+// names never contain '-'. Entries that do not match are skipped.
+std::vector<Package> parse_hpkg_filenames(const std::string& listing,
+                                          const std::string& location);
+
+// ---- the enumeration interface ----
+
+class Source {
+public:
+    virtual ~Source() = default;
+    // Fills `out` with every activated package. Returns false (and sets
+    // `error`) only when nothing could be enumerated at all.
+    virtual bool list(std::vector<Package>& out, std::string& error) = 0;
+    // Short tag for logs: which path produced the list.
+    virtual std::string describe() const = 0;
+};
+
+// Live Haiku source: `pkgman search -i -a -D`, falling back to the .hpkg
+// names in /boot/system/packages and ~/config/packages when pkgman fails or
+// returns nothing. Bounded: each command has a hard timeout.
+class HaikuSource : public Source {
+public:
+    bool list(std::vector<Package>& out, std::string& error) override;
+    std::string describe() const override { return last_path_; }
+
+private:
+    std::string last_path_ = "none";
+};
+
+// Canned source for tests.
+class StaticSource : public Source {
+public:
+    explicit StaticSource(std::vector<Package> pkgs, bool ok = true)
+        : pkgs_(std::move(pkgs)), ok_(ok) {}
+    bool list(std::vector<Package>& out, std::string& error) override {
+        if (!ok_) { error = "static source failure"; return false; }
+        out = pkgs_;
+        return true;
+    }
+    std::string describe() const override { return "static"; }
+
+private:
+    std::vector<Package> pkgs_;
+    bool ok_;
+};
+
+}  // namespace pkginv

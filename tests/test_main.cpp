@@ -16,8 +16,10 @@
 #include "log.h"
 #include "mgs.h"
 #include "patch.h"
+#include "pkginv.h"
 #include "runner.h"
 #include "s3.h"
+#include "selfscan.h"
 #include "session.h"
 #include "util.h"
 #include "websocket.h"
@@ -768,6 +770,192 @@ void test_session_outbox() {
 
 }  // namespace
 
+// ---- patch self-report: enumerator, interval, cycle ----
+
+void test_pkginv_revision() {
+    std::printf("pkginv: version/revision split\n");
+    struct Case { const char* in; const char* ver; const char* rev; };
+    const Case cases[] = {
+        {"3.0.16-1", "3.0.16", "1"},
+        {"r1~beta6_hrev60011-1", "r1~beta6_hrev60011", "1"},
+        {"1.2.3~rc1-12", "1.2.3~rc1", "12"},
+        {"2.0", "2.0", ""},                // no revision
+        {"1.0-", "1.0-", ""},              // dangling dash is not a revision
+        {"1.0-beta", "1.0-beta", ""},      // non-numeric tail is not a revision
+    };
+    for (const Case& c : cases) {
+        std::string v, r;
+        pkginv::split_revision(c.in, v, r);
+        check_eq(v, c.ver, std::string("version of ") + c.in);
+        check_eq(r, c.rev, std::string("revision of ") + c.in);
+    }
+    pkginv::Package p;
+    p.version = "3.0.16";
+    p.revision = "1";
+    check_eq(p.full_version(), "3.0.16-1", "full_version rejoins revision");
+    p.revision.clear();
+    check_eq(p.full_version(), "3.0.16", "full_version without revision");
+}
+
+void test_pkginv_pkgman_search() {
+    std::printf("pkginv: pkgman search --details parsing (table-driven)\n");
+    struct Expect { const char* loc; const char* name; const char* ver; const char* rev; const char* arch; };
+    struct Case {
+        const char* what;
+        std::string output;
+        std::vector<Expect> want;
+    };
+    // Shape per TextTable::Print (src/kits/shared/TextTable.cpp:231): header,
+    // dash rule, two-space separated padded cells.
+    const std::vector<Case> cases = {
+        {"system + home rows, sorted system-first then by name",
+         "Repository  Name       Version                 Arch \n"
+         "----------------------------------------------------\n"
+         "<system>    zlib       1.3.1-2                 arm64\n"
+         "<system>    haiku      r1~beta6_hrev60011-1    arm64\n"
+         "<home>      nano       8.2-1                   arm64\n"
+         "<system>    openssl3   3.0.16-1                arm64\n"
+         "<system>    ca_root_certificates  2024_07_02-1  any\n",
+         {{"system", "ca_root_certificates", "2024_07_02", "1", "any"},
+          {"system", "haiku", "r1~beta6_hrev60011", "1", "arm64"},
+          {"system", "openssl3", "3.0.16", "1", "arm64"},
+          {"system", "zlib", "1.3.1", "2", "arm64"},
+          {"home", "nano", "8.2", "1", "arm64"}}},
+        {"remote-repository rows and noise ignored",
+         "Repository  Name  Version  Arch\n"
+         "-------------------------------\n"
+         "DeBeOS      curl  8.11.1-1 arm64\n"
+         "<system>    curl  8.10.0-1 arm64\n"
+         "Continue? [yes/no]\n",
+         {{"system", "curl", "8.10.0", "1", "arm64"}}},
+        {"duplicates collapsed",
+         "<system>  bash  5.2.032-1  arm64\n<system>  bash  5.2.032-1  arm64\n",
+         {{"system", "bash", "5.2.032", "1", "arm64"}}},
+        {"nothing installed", "No matching packages found.\n", {}},
+        {"empty output", "", {}},
+    };
+    for (const Case& c : cases) {
+        std::vector<pkginv::Package> got = pkginv::parse_pkgman_search_details(c.output);
+        check(got.size() == c.want.size(), std::string(c.what) + ": count " +
+                                               std::to_string(got.size()) + " want " +
+                                               std::to_string(c.want.size()));
+        for (size_t i = 0; i < got.size() && i < c.want.size(); i++) {
+            const std::string at = std::string(c.what) + " [" + std::to_string(i) + "] ";
+            check_eq(got[i].location, c.want[i].loc, at + "location");
+            check_eq(got[i].name, c.want[i].name, at + "name");
+            check_eq(got[i].version, c.want[i].ver, at + "version");
+            check_eq(got[i].revision, c.want[i].rev, at + "revision");
+            check_eq(got[i].architecture, c.want[i].arch, at + "arch");
+        }
+    }
+}
+
+void test_pkginv_hpkg_filenames() {
+    std::printf("pkginv: .hpkg filename fallback\n");
+    const std::string listing =
+        "administrative\n"
+        "haiku-r1~beta6_hrev60011-1-arm64.hpkg\n"
+        "/boot/system/packages/openssl3-3.0.16-1-arm64.hpkg\n"
+        "ca_root_certificates-2024_07_02-1-any.hpkg\n"
+        "noversion.hpkg\n"
+        "README\n";
+    std::vector<pkginv::Package> got = pkginv::parse_hpkg_filenames(listing, "system");
+    check(got.size() == 3, "three valid hpkg names, got " + std::to_string(got.size()));
+    if (got.size() == 3) {
+        check_eq(got[0].name, "ca_root_certificates", "sorted by name");
+        check_eq(got[0].architecture, "any", "arch from filename");
+        check_eq(got[1].name, "haiku", "system package");
+        check_eq(got[1].version, "r1~beta6_hrev60011", "prerelease version");
+        check_eq(got[1].revision, "1", "revision");
+        check_eq(got[2].name, "openssl3", "path prefix stripped");
+        check_eq(got[2].location, "system", "location carried");
+    }
+}
+
+void test_selfscan_interval() {
+    std::printf("selfscan: --patch-scan-interval parsing\n");
+    struct Case { const char* in; bool ok; int64_t secs; };
+    const Case cases[] = {
+        {"daily", true, 86400}, {"DAILY", true, 86400}, {"hourly", true, 3600},
+        {"off", true, 0},       {"0", true, 0},         {"3600", true, 3600},
+        {"90m", true, 5400},    {"12h", true, 43200},   {"1d", true, 86400},
+        {"300s", true, 300},    {"60", false, 0},       {"4m", false, 0},
+        {"", false, 0},         {"1w", false, 0},       {"-5", false, 0},
+        {"12hours", false, 0},  {"99999999999", false, 0},
+    };
+    for (const Case& c : cases) {
+        int64_t s = -1;
+        std::string err;
+        const bool ok = selfscan::parse_interval(c.in, s, err);
+        check(ok == c.ok, std::string("interval '") + c.in + "' accepted=" + (ok ? "1" : "0"));
+        if (ok && c.ok) check(s == c.secs, std::string("interval '") + c.in + "' seconds");
+    }
+}
+
+class RecordingSink : public selfscan::Sink {
+public:
+    bool ok = true;
+    int calls = 0;
+    std::vector<pkginv::Package> last;
+    std::string last_capture;
+    bool submit(const std::vector<pkginv::Package>& p, const std::string& capture_time,
+                size_t& bytes, std::string& detail) override {
+        calls++;
+        last = p;
+        last_capture = capture_time;
+        bytes = 42;
+        detail = ok ? "recorded" : "sink failure";
+        return ok;
+    }
+    std::string describe() const override { return "recording"; }
+};
+
+void test_selfscan_cycle() {
+    std::printf("selfscan: cycle + patch mutex\n");
+    pkginv::Package a;
+    a.name = "zlib"; a.version = "1.3.1"; a.revision = "2"; a.architecture = "arm64";
+    a.location = "system";
+    pkginv::StaticSource src({a});
+    RecordingSink sink;
+
+    selfscan::CycleResult r = selfscan::run_cycle(src, sink, 1765728000);
+    check(r.ran && r.ok, "cycle ran and succeeded");
+    check(r.packages == 1 && sink.calls == 1, "one package submitted once");
+    check_eq(r.execution_id, "self-scan-1765728000", "self-generated execution id");
+    check_eq(sink.last_capture, "2025-12-14T16:00:00Z", "capture time is the scan time");
+    check(r.bytes == 42, "bytes from sink");
+    const std::string line = selfscan::format_cycle_log(r, 1765814400);
+    check(line.find("result=ok") != std::string::npos &&
+              line.find("packages=1") != std::string::npos &&
+              line.find("next_run=2025-12-15T16:00:00Z") != std::string::npos,
+          "structured log line: " + line);
+
+    // A pushed patch document holds the mutex: the scan must skip, not block.
+    {
+        std::lock_guard<std::mutex> held(patch::state_mutex());
+        std::thread t([&] { r = selfscan::run_cycle(src, sink, 1765728001); });
+        t.join();
+    }
+    check(!r.ran && sink.calls == 1, "scan deferred while patch mutex held");
+    check(selfscan::format_cycle_log(r, 0).find("result=skipped") != std::string::npos,
+          "skipped cycle logged");
+
+    // Mutex is released after the cycle (a later patch document can run).
+    r = selfscan::run_cycle(src, sink, 1765728002);
+    check(r.ran, "mutex free after previous cycle");
+    {
+        std::unique_lock<std::mutex> l(patch::state_mutex(), std::try_to_lock);
+        check(l.owns_lock(), "cycle does not leak the patch mutex");
+    }
+
+    pkginv::StaticSource bad({}, false);
+    r = selfscan::run_cycle(bad, sink, 1765728003);
+    check(r.ran && !r.ok && sink.calls == 2, "enumeration failure: no submit");
+    sink.ok = false;
+    r = selfscan::run_cycle(src, sink, 1765728004);
+    check(r.ran && !r.ok, "sink failure reported");
+}
+
 int main() {
     // Keep the expected warnings (timeouts, unsupported plugins) out of the way.
     logging::init("", logging::Error, true);
@@ -796,6 +984,11 @@ int main() {
     test_mgs_agentmessage();
     test_session_parsing();
     test_session_outbox();
+    test_pkginv_revision();
+    test_pkginv_pkgman_search();
+    test_pkginv_hpkg_filenames();
+    test_selfscan_interval();
+    test_selfscan_cycle();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

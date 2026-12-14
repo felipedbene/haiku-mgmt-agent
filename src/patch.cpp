@@ -59,6 +59,11 @@ json::Value compliance_row(const Update& u, const std::string& state,
 
 }  // namespace
 
+std::mutex& state_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 bool is_patch_document(const std::string& document_name) {
     // Both the Run Command document and the State Manager association variant
     // (DHMC pushes the latter at every managed node it configures patching for).
@@ -204,6 +209,10 @@ runner::DocumentOutcome run_baseline(const Context& ctx, const json::Value& para
     sr.plugin_id = "PatchLinux";
     sr.action = "aws:runShellScript";
     sr.start_time = util::iso8601(util::now_epoch_ms());
+
+    // One pkgman operation at a time (see state_mutex in patch.h). A pushed
+    // document waits for an in-progress self-scan; scans are short and bounded.
+    std::lock_guard<std::mutex> state_lock(state_mutex());
 
     std::string out, errout;
     bool failed = false;

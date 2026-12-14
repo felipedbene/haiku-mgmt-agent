@@ -36,8 +36,10 @@
 #include "json.h"
 #include "log.h"
 #include "patch.h"
+#include "pkginv.h"
 #include "runner.h"
 #include "s3.h"
+#include "selfscan.h"
 #include "selfupdate.h"
 #include "session.h"
 #include "timesync.h"
@@ -67,6 +69,9 @@ const char* kSendCommandTopic = "aws.ssm.sendCommand";
 const char* kCancelCommandTopic = "aws.ssm.cancelCommand";
 
 std::atomic<bool> g_stop{false};
+// Flipped by the first successful UpdateInstanceInformation: the startup
+// self-scan waits for the node to be registered.
+std::atomic<bool> g_registered{false};
 
 void on_signal(int sig) {
     g_stop.store(true);
@@ -83,6 +88,11 @@ struct Options {
     bool session_manager = true;  // open the MGS control channel for Session Manager
     std::string update_manifest;  // empty => no self-update polling
     std::string binary_path = kDefaultBinaryPath;
+    int64_t patch_scan_interval = selfscan::kDefaultIntervalSeconds;
+    // Run only the self-scan loop: no UpdateInstanceInformation, no MDS poll,
+    // no MGS. For hosts where the official amazon-ssm-agent is the registered
+    // SSM agent and haiku-mgmt-agent must not double-register the node.
+    bool scan_only = false;
 };
 
 // Haiku boots at epoch 0 with no NTP client, so this is not optional in practice.
@@ -104,6 +114,12 @@ void usage() {
         "                         self-update when it names a newer version\n"
         "  --binary-path PATH     where a raw-binary self-update swaps the executable\n"
         "                         (default %s)\n"
+        "  --patch-scan-interval I  autonomous scan-only package/patch self-report:\n"
+        "                         daily (default), hourly, off, <seconds>, or Nm/Nh/Nd\n"
+        "                         (min 300s); first scan right after registration\n"
+        "  --scan-only            run only the self-scan loop (no SSM registration, no\n"
+        "                         polling, no Session Manager); for hosts where the\n"
+        "                         official amazon-ssm-agent is the registered agent\n"
         "  --foreground           log to stderr as well as the log file\n"
         "  --log-file PATH        default %s\n"
         "  --log-level L          debug|info|warn|error (default info)\n"
@@ -468,6 +484,7 @@ struct Agent {
             return false;
         }
         logging::debug("UpdateInstanceInformation ok");
+        if (!g_registered.exchange(true)) logging::info("node registered (first health ping ok)");
         return true;
     }
 };
@@ -628,6 +645,25 @@ int cmd_self_update(int argc, char** argv) {
     }
 }
 
+// The self-scan output target. Chosen per docs/patch-self-report.md (STEP 0).
+// PLACEHOLDER until STEP 0 lands: logs what would be submitted, submits nothing.
+class LogOnlySink : public selfscan::Sink {
+public:
+    bool submit(const std::vector<pkginv::Package>& packages, const std::string& capture_time,
+                size_t& bytes, std::string& detail) override {
+        bytes = 0;
+        detail = "log-only sink: " + std::to_string(packages.size()) + " package(s) at " +
+                 capture_time + " not submitted";
+        return true;
+    }
+    std::string describe() const override { return "log-only"; }
+};
+
+std::unique_ptr<selfscan::Sink> make_scan_sink(Agent& agent) {
+    (void)agent;
+    return std::unique_ptr<selfscan::Sink>(new LogOnlySink());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -647,6 +683,15 @@ int main(int argc, char** argv) {
         if (a == "--no-session-manager") { opt.session_manager = false; continue; }
         if (a == "--update-manifest" && i + 1 < argc) { opt.update_manifest = argv[++i]; continue; }
         if (a == "--binary-path" && i + 1 < argc) { opt.binary_path = argv[++i]; continue; }
+        if (a == "--scan-only") { opt.scan_only = true; continue; }
+        if (a == "--patch-scan-interval" && i + 1 < argc) {
+            std::string err;
+            if (!selfscan::parse_interval(argv[++i], opt.patch_scan_interval, err)) {
+                std::fprintf(stderr, "--patch-scan-interval: %s\n", err.c_str());
+                return 2;
+            }
+            continue;
+        }
         if (a == "--log-file" && i + 1 < argc) { opt.log_path = argv[++i]; continue; }
         if (a == "--log-level" && i + 1 < argc) {
             std::string l = argv[++i];
@@ -708,6 +753,23 @@ int main(int argc, char** argv) {
                   agent.id.instance_id.c_str(), agent.id.region.c_str(),
                   agent.id.availability_zone.c_str(), platform_name.c_str(),
                   platform_version.c_str());
+
+    if (opt.scan_only) {
+        if (opt.patch_scan_interval <= 0) {
+            logging::error("--scan-only with --patch-scan-interval off has nothing to do");
+            return 2;
+        }
+        logging::info("scan-only mode: no SSM registration, polling or Session Manager");
+        pkginv::HaikuSource source;
+        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(agent);
+        selfscan::LoopOptions lopt;
+        lopt.interval_seconds = opt.patch_scan_interval;
+        lopt.stop = &g_stop;
+        lopt.registered = nullptr;  // the official agent owns registration
+        selfscan::run_loop(source, *sink, lopt);
+        logging::logf(logging::Info, "%s stopped", kAgentName);
+        return 0;
+    }
 
     if (opt.ping_once) {
         bool ok = agent.health_ping(platform_name, platform_version);
@@ -771,6 +833,22 @@ int main(int argc, char** argv) {
         });
     }
 
+    // Patch self-report: scan-only, startup scan after the first successful
+    // health ping, then every --patch-scan-interval. Shares patch::state_mutex
+    // with pushed AWS-RunPatchBaseline documents.
+    std::thread scan_thread;
+    if (opt.patch_scan_interval > 0) {
+        scan_thread = std::thread([&agent, &opt]() {
+            pkginv::HaikuSource source;
+            std::unique_ptr<selfscan::Sink> sink = make_scan_sink(agent);
+            selfscan::LoopOptions lopt;
+            lopt.interval_seconds = opt.patch_scan_interval;
+            lopt.stop = &g_stop;
+            lopt.registered = &g_registered;
+            selfscan::run_loop(source, *sink, lopt);
+        });
+    }
+
     // F6: Session Manager. The control channel lives on its own thread and
     // reconnects with backoff, mirroring the MDS poll loop's resilience. Each
     // interactive session forks a pty-backed /bin/sh inside session::run.
@@ -819,6 +897,7 @@ int main(int argc, char** argv) {
         logging::warn("in-flight commands did not finish within the drain window");
     health.join();
     if (updater.joinable()) updater.join();
+    if (scan_thread.joinable()) scan_thread.join();
     if (session_thread.joinable()) session_thread.join();
     logging::logf(logging::Info, "%s stopped", kAgentName);
     return 0;

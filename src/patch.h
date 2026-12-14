@@ -15,6 +15,7 @@
 // update is reported as InstalledPendingReboot instead.
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,11 @@ struct Report {
 json::Value inventory_items(const Report& r, const std::string& capture_time);
 
 // ---- orchestration (needs a live instance) ----
+
+// Serializes everything that touches pkgman/patch state: a pushed
+// AWS-RunPatchBaseline (run_baseline holds it for the whole operation) and the
+// autonomous self-scan (selfscan.h), so a scan never overlaps an Install.
+std::mutex& state_mutex();
 
 struct Context {
     aws::CredentialProvider* creds = nullptr;
