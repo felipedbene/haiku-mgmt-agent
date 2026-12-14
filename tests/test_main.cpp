@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -983,16 +984,17 @@ void test_pkginv_metadata() {
         "@@hpkg /boot/system/packages/broken.hpkg\n";  // package list failed: no name
     std::map<std::string, pkginv::Meta> meta = pkginv::parse_package_info_dump(dump);
     check(meta.size() == 2, "two blocks with names, got " + std::to_string(meta.size()));
-    check_eq(meta["openssl3"].vendor, "Haiku Project", "vendor");
-    check_eq(meta["openssl3"].url, "https://www.openssl.org/", "first URL wins");
-    check_eq(meta["openssl3"].summary, "Secure Socket Layer toolkit", "summary");
+    const std::string ok = pkginv::meta_key("system", "openssl3", "3.0.16-1");
+    check_eq(meta[ok].vendor, "Haiku Project", "vendor");
+    check_eq(meta[ok].url, "https://www.openssl.org/", "first URL wins");
+    check_eq(meta[ok].summary, "Secure Socket Layer toolkit", "summary");
 
     std::vector<pkginv::Package> pkgs = pkginv::parse_pkgman_search_details(
         "<system>  openssl3  3.0.16-1  arm64\n"
         "<system>  nano      8.2-1     arm64\n"
         "<system>  zlib      1.3.1-2   arm64\n");
     // Version mismatch must not borrow metadata from a different build.
-    meta["zlib"] = pkginv::Meta{"/boot/system/packages/zlib-1.3-1-arm64.hpkg", "zlib", "1.3-1",
+    meta[pkginv::meta_key("system", "zlib", "1.3-1")] = pkginv::Meta{"/boot/system/packages/zlib-1.3-1-arm64.hpkg", "zlib", "1.3-1",
                                 "arm64", "V", "", "", ""};
     pkginv::enrich(pkgs, meta);
     check(pkgs.size() == 3, "three packages");
@@ -1003,6 +1005,25 @@ void test_pkginv_metadata() {
         check(pkgs[2].vendor.empty() && pkgs[2].file_name.empty(),
               "mismatched version not enriched");
     }
+
+    // Same name in system and home at different versions: each gets its own.
+    std::map<std::string, pkginv::Meta> both = pkginv::parse_package_info_dump(
+        "@@hpkg /boot/system/packages/nano-8.2-1-arm64.hpkg\n\tname: nano\n\tversion: 8.2-1\n"
+        "\tvendor: SysVendor\n"
+        "@@hpkg /boot/home/config/packages/nano-8.3-1-arm64.hpkg\n\tname: nano\n"
+        "\tversion: 8.3-1\n\tvendor: HomeVendor\n");
+    check(both.size() == 2, "system and home blocks kept apart");
+    std::vector<pkginv::Package> two = pkginv::parse_pkgman_search_details(
+        "<system>  nano  8.2-1  arm64\n<home>  nano  8.3-1  arm64\n");
+    pkginv::enrich(two, both);
+    check(two.size() == 2, "two nano rows");
+    if (two.size() == 2) {
+        check_eq(two[0].vendor, "SysVendor", "system copy enriched from system hpkg");
+        check_eq(two[1].vendor, "HomeVendor", "home copy enriched from home hpkg");
+        check_eq(two[1].file_name, "nano-8.3-1-arm64.hpkg", "home file name");
+    }
+    check_eq(pkginv::location_of_path("/boot/home/config/packages/x.hpkg"), "home", "home path");
+    check_eq(pkginv::location_of_path("/boot/system/packages/x.hpkg"), "system", "system path");
 }
 
 void test_appfile_mapping() {
@@ -1160,6 +1181,27 @@ void test_selfscan_holds_mutex_for_write() {
     check(l.owns_lock(), "released after the cycle");
 }
 
+void test_patch_waits_for_scan() {
+    std::printf("patch: pushed document waits for a running scan\n");
+    std::atomic<bool> finished{false};
+    std::unique_lock<std::mutex> held(patch::state_mutex());  // a "running scan"
+    std::thread doc([&] {
+        patch::Context ctx;
+        ctx.command_id = "cmd-wait";
+        ctx.report_inventory = false;
+        // Invalid Operation: fails fast after taking the lock, runs no pkgman.
+        json::Value params = json::obj();
+        params.object["Operation"] = json::str("Nope");
+        runner::DocumentOutcome o = patch::run_baseline(ctx, params);
+        finished.store(o.status == "Failed");
+    });
+    ::usleep(300 * 1000);
+    check(!finished.load(), "document blocked while the scan holds the mutex");
+    held.unlock();
+    doc.join();
+    check(finished.load(), "document ran after the scan released the mutex");
+}
+
 int main() {
     // Keep the expected warnings (timeouts, unsupported plugins) out of the way.
     logging::init("", logging::Error, true);
@@ -1197,6 +1239,7 @@ int main() {
     test_appfile_mapping();
     test_appfile_atomic_write();
     test_selfscan_holds_mutex_for_write();
+    test_patch_waits_for_scan();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -70,11 +70,18 @@ struct Meta {
     std::string path;  // full path of the .hpkg
     std::string name, version, architecture, vendor, packager, summary, url;
 };
-// Keyed by package name (first block wins; a name is activated once per location).
+// Join key: install location + name + full version, so a package present in
+// both system and home at different versions gets the right metadata for each.
+std::string meta_key(const std::string& location, const std::string& name,
+                     const std::string& full_version);
+// "home" for paths under /boot/home, else "system".
+std::string location_of_path(const std::string& path);
+
+// Keyed by meta_key(location_of_path(path), name, version); first block wins.
 std::map<std::string, Meta> parse_package_info_dump(const std::string& dump);
 
 // Fills vendor/packager/summary/url/file_name (and architecture when empty)
-// from `meta` for packages whose name and full version match.
+// from `meta` for packages whose location, name and full version all match.
 void enrich(std::vector<Package>& pkgs, const std::map<std::string, Meta>& meta);
 
 // ---- the enumeration interface ----

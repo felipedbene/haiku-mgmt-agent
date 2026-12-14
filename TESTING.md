@@ -2,7 +2,7 @@
 
 ## Patch self-report (`feature/patch-self-report`) — host-validated, live gates PENDING
 
-Host: `make check` 712/712 (enumerator parsers, hpkg metadata join, interval
+Host: `make check` 721/721 (enumerator parsers, hpkg metadata join, interval
 parsing, AWS:Application mapping incl. unicode/missing fields/empty list,
 atomic write, patch-mutex skip and hold-across-write). Design:
 `docs/patch-self-report.md`.

@@ -127,12 +127,24 @@ std::vector<Package> parse_hpkg_filenames(const std::string& listing,
     return out;
 }
 
+std::string meta_key(const std::string& location, const std::string& name,
+                     const std::string& full_version) {
+    return location + "|" + name + "|" + full_version;
+}
+
+std::string location_of_path(const std::string& path) {
+    return util::starts_with(path, "/boot/home/") ? "home" : "system";
+}
+
 std::map<std::string, Meta> parse_package_info_dump(const std::string& dump) {
     std::map<std::string, Meta> out;
     Meta cur;
     bool have = false;
     auto flush = [&] {
-        if (have && !cur.name.empty() && !out.count(cur.name)) out[cur.name] = cur;
+        if (have && !cur.name.empty()) {
+            const std::string k = meta_key(location_of_path(cur.path), cur.name, cur.version);
+            if (!out.count(k)) out[k] = cur;
+        }
         cur = Meta();
         have = false;
     };
@@ -167,10 +179,9 @@ std::map<std::string, Meta> parse_package_info_dump(const std::string& dump) {
 
 void enrich(std::vector<Package>& pkgs, const std::map<std::string, Meta>& meta) {
     for (Package& p : pkgs) {
-        auto it = meta.find(p.name);
+        auto it = meta.find(meta_key(p.location, p.name, p.full_version()));
         if (it == meta.end()) continue;
         const Meta& m = it->second;
-        if (!m.version.empty() && m.version != p.full_version()) continue;
         p.vendor = m.vendor;
         p.packager = m.packager;
         p.summary = m.summary;

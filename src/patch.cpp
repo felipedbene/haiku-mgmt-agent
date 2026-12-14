@@ -210,9 +210,20 @@ runner::DocumentOutcome run_baseline(const Context& ctx, const json::Value& para
     sr.action = "aws:runShellScript";
     sr.start_time = util::iso8601(util::now_epoch_ms());
 
-    // One pkgman operation at a time (see state_mutex in patch.h). A pushed
-    // document waits for an in-progress self-scan; scans are short and bounded.
-    std::lock_guard<std::mutex> state_lock(state_mutex());
+    // One pkgman operation at a time within this process (see state_mutex in
+    // patch.h). A pushed document waits for an in-progress self-scan; scans are
+    // bounded by their exec timeouts (worst case ~8 min, typically seconds).
+    std::unique_lock<std::mutex> state_lock(state_mutex(), std::try_to_lock);
+    if (!state_lock.owns_lock()) {
+        logging::logf(logging::Info,
+                      "patch baseline %s: waiting for a running self-scan to finish",
+                      ctx.command_id.c_str());
+        const int64_t waited_from = util::now_epoch();
+        state_lock.lock();
+        logging::logf(logging::Info, "patch baseline %s: self-scan done after %llds; starting",
+                      ctx.command_id.c_str(),
+                      static_cast<long long>(util::now_epoch() - waited_from));
+    }
 
     std::string out, errout;
     bool failed = false;

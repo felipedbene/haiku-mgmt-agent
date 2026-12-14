@@ -76,9 +76,12 @@ json::Value inventory_items(const Report& r, const std::string& capture_time);
 
 // ---- orchestration (needs a live instance) ----
 
-// Serializes everything that touches pkgman/patch state: a pushed
+// Serializes pkgman/patch work *inside one haiku-mgmt-agent process*: a pushed
 // AWS-RunPatchBaseline (run_baseline holds it for the whole operation) and the
-// autonomous self-scan (selfscan.h), so a scan never overlaps an Install.
+// daemon's own self-scan thread (selfscan.h). It is in-process only: a separate
+// `haiku-mgmt-agent patch ...` or `self-scan` CLI process, or the official
+// amazon-ssm-agent, is not excluded by it. That is acceptable because the scan
+// path only reads package state; it is not a cross-process lock.
 std::mutex& state_mutex();
 
 struct Context {

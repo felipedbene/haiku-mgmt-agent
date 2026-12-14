@@ -735,6 +735,32 @@ int main(int argc, char** argv) {
     aws::CredentialProvider provider(&agent.imds);
     agent.creds = &provider;
 
+    // Scan-only (beside the official amazon-ssm-agent): purely local work, so
+    // no IMDS retry loop, no clock change under the other agent, and no exit
+    // when IMDS is unreachable. One quick identity read, for logs only.
+    if (opt.scan_only) {
+        if (opt.patch_scan_interval <= 0) {
+            logging::error("--scan-only with --patch-scan-interval off has nothing to do");
+            return 2;
+        }
+        aws::InstanceIdentity sid;
+        const bool have_id = agent.imds.identity(sid);
+        logging::logf(logging::Info,
+                      "scan-only mode (instance=%s): no SSM registration, polling or Session "
+                      "Manager; writing %s",
+                      have_id ? sid.instance_id.c_str() : "unknown (IMDS unreachable)",
+                      opt.application_file.c_str());
+        pkginv::HaikuSource source;
+        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
+        selfscan::LoopOptions lopt;
+        lopt.interval_seconds = opt.patch_scan_interval;
+        lopt.stop = &g_stop;
+        lopt.registered = nullptr;  // the official agent owns registration
+        selfscan::run_loop(source, *sink, lopt);
+        logging::logf(logging::Info, "%s stopped", kAgentName);
+        return 0;
+    }
+
     // At boot, launch_daemon may start us before the network is configured, so
     // retry rather than exiting and relying on the service restart loop.
     bool identified = false;
@@ -767,23 +793,6 @@ int main(int argc, char** argv) {
                   agent.id.instance_id.c_str(), agent.id.region.c_str(),
                   agent.id.availability_zone.c_str(), platform_name.c_str(),
                   platform_version.c_str());
-
-    if (opt.scan_only) {
-        if (opt.patch_scan_interval <= 0) {
-            logging::error("--scan-only with --patch-scan-interval off has nothing to do");
-            return 2;
-        }
-        logging::info("scan-only mode: no SSM registration, polling or Session Manager");
-        pkginv::HaikuSource source;
-        std::unique_ptr<selfscan::Sink> sink = make_scan_sink(opt.application_file);
-        selfscan::LoopOptions lopt;
-        lopt.interval_seconds = opt.patch_scan_interval;
-        lopt.stop = &g_stop;
-        lopt.registered = nullptr;  // the official agent owns registration
-        selfscan::run_loop(source, *sink, lopt);
-        logging::logf(logging::Info, "%s stopped", kAgentName);
-        return 0;
-    }
 
     if (opt.ping_once) {
         bool ok = agent.health_ping(platform_name, platform_version);

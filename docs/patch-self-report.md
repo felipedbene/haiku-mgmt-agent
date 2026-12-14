@@ -89,13 +89,27 @@ unmarshals: `{"Content":[ApplicationData...]}`. Every entry carries all eleven
 
 Vendor/packager/summary/URL come from one `package list -i <file>` per
 activated `.hpkg` (PackageInfoPrinter output), joined to the pkgman list by
-name and exact version; a failure there only leaves those fields empty.
+install location (system/home, from the `.hpkg` path), name and exact version,
+so a package installed in both locations at different versions gets the right
+metadata for each; a failure there only leaves those fields empty.
 An empty enumeration still writes `{"Content":[]}`.
 
 The write is atomic: parent created `0755` if missing, `.<name>.tmp.<pid>` in
 the same directory, `fchmod 0644`, `fsync`, `rename`, `fsync` of the directory.
 The whole cycle (enumerate + write) runs under `patch::state_mutex()`; a cycle
-that finds it held by a pushed patch document skips and retries in 5 minutes.
+that finds it held by a pushed patch document skips and retries in 5 minutes,
+and a pushed document that finds a scan running logs that it is waiting, then
+runs when the scan ends. The mutex is **in-process only**: it orders the
+daemon's own scan thread against patch documents that daemon receives. It does
+not exclude a separate `haiku-mgmt-agent patch ...` / `self-scan` CLI process
+or the official agent. That is acceptable because the scan path only reads
+package state.
+
+**The file only matters with the official amazon-ssm-agent alongside.** Nothing
+in haiku-mgmt-agent uploads it. When haiku-mgmt-agent is itself the registered
+agent (normal daemon mode, no official agent), the file is written but nobody
+ships it; disable the scan there with `--patch-scan-interval off` if that work
+is unwanted.
 
 On-box one-shot: `haiku-mgmt-agent self-scan [--application-file PATH]` (no
 AWS call). The official agent picks the file up on its next PVRE association
@@ -111,7 +125,7 @@ run (hourly).
 - `src/selfscan.{h,cpp}`: `--patch-scan-interval` parsing (`daily` default,
   `hourly`, `off`, seconds or `Nm`/`Nh`/`Nd`, minimum 300 s); `run_cycle`
   try-locks `patch::state_mutex()` and skips (retrying in 5 min) while a pushed
-  `AWS-RunPatchBaseline` holds it, releases it before any output I/O; one
+  `AWS-RunPatchBaseline` holds it, and holds it through the file write; one
   structured `key=value` log line per cycle (execution id `self-scan-<unix_ts>`,
   result, source, packages, bytes, next run, detail).
 - `patch::state_mutex()`: `run_baseline` now holds it for the whole operation.
@@ -127,6 +141,36 @@ the flag `--scan-only` runs **only** the self-scan loop: no
 `UpdateInstanceInformation`, no MDS polling, no MGS control channel, and no
 AWS API call at all with path A (the official agent ships the file). In that
 mode the startup scan runs immediately instead of waiting for a health ping.
+It also skips the IMDS identity retry loop and the clock correction (the
+clock is the official agent's business there): it makes one quick IMDS read
+for the instance id in its log line and carries on if IMDS is unreachable.
+
+### Service file (survives reboots)
+
+`packaging/launch/haiku-mgmt-agent-scan-only` is a launch_daemon `service`
+(signature `x-vnd.haiku-mgmt-agent-scan-only`) that runs
+`/boot/system/non-packaged/bin/haiku-mgmt-agent --scan-only` on every boot and
+restarts it if it dies. Do not install it together with the full
+`haiku-mgmt-agent` job on one host.
+
+Install:
+
+```sh
+mkdir -p /boot/system/non-packaged/bin
+cp haiku-mgmt-agent /boot/system/non-packaged/bin/ && chmod +x /boot/system/non-packaged/bin/haiku-mgmt-agent
+cp packaging/launch/haiku-mgmt-agent-scan-only /boot/system/settings/launch/haiku-mgmt-agent-scan-only
+sync
+launch_roster start x-vnd.haiku-mgmt-agent-scan-only   # or reboot
+```
+
+Remove:
+
+```sh
+launch_roster stop x-vnd.haiku-mgmt-agent-scan-only
+rm /boot/system/settings/launch/haiku-mgmt-agent-scan-only
+rm -f /var/lib/haiku/inventory/application.json   # optional: stop reporting packages
+sync
+```
 
 ## IAM
 
