@@ -1,0 +1,105 @@
+# Patch self-report (clearing PVRE OS_PATCHING RESOURCE_NOT_REPORTING)
+
+Status: **enumerator, interval flag and scan loop built; output path BLOCKED on a
+decision** (see "Open decision"). Nothing in this feature installs or updates a
+package: it only reads pkgman state.
+
+## Problem
+
+On a Haiku EC2 host the official `amazon-ssm-agent` (Haiku port) reports
+`AWS:Application` = 0 entries. Its application gatherer only knows dpkg/rpm/snap
+(`agent/plugins/inventory/gatherers/application/dataProvider_unix.go:134-181`
+upstream), finds none, logs "Unable to detect package manager" and returns
+nothing. PVRE therefore sees a NAWS host that sends no package list and raises
+`OS_PATCHING.RESOURCE_NOT_REPORTING`.
+
+## STEP 0 answer: which inventory type PVRE reads
+
+**PVRE reads `AWS:Application` only** (plus `AWS:WindowsUpdate` on Windows). Not
+`AWS:PatchSummary`, not `AWS:PatchCompliance`, not `Custom:*`.
+
+Evidence (full write-up from the STEP 0 research, 2026-12-14):
+
+- SSM Inventory on-call runbook (PVRE tickets): "the PVRE team looks at the
+  Inventory type **Application** only and does not actually use the
+  ComplianceItem or ComplianceSummary inventory items." PVRE collects it through
+  the PVRE association + resource data sync.
+- PVRE Missing Findings FAQ: a NAWS host is "missing" when the reporting agent
+  does not send its installed OS package list. The Non-Amazon-Linux wiki: a
+  reporting host on an OS PVRE does not support is bucketed "unsupported", which
+  does not count as missing.
+- Empirical, same account/region: a healthy AL2023 host under the same PVRE
+  association populated `AWS:Application` (494 entries) and had **zero**
+  `AWS:PatchSummary` / `AWS:PatchCompliance`. So patch-summary data is not what
+  makes a host "reporting".
+
+Consequences for this feature:
+
+- The `Custom:*` file drop the PVRE association already uploads from Haiku
+  (`/var/lib/amazon/ssm/<instance-id>/inventory/custom/*.json`, proven by
+  `Custom:SystemInfo` on the monitor box) **cannot** carry the data: the custom
+  gatherer rejects any TypeName not starting with `Custom:`
+  (`gatherers/custom/customGatherer.go:41,231-233`), and PVRE ignores Custom types.
+- `PutInventory` *does* accept `AWS:Application` from the instance role, but
+  haiku-mgmt-agent calling it would be the second uploader the spec forbids, and
+  the official agent's own (empty) `AWS:Application` upload on each association
+  run would overwrite it.
+- `AWS:PatchSummary` (the existing F5 path) does not help clear the finding.
+
+## Paths that reach `AWS:Application`
+
+| | Path | Clears finding | Change needed |
+|---|---|---|---|
+| **A** | haiku-mgmt-agent writes `/var/lib/haiku/inventory/application.json` (`{"Content":[ApplicationData...]}`); the Haiku port adds `"Haiku"` to `inventoryApplicationFileSupportedPlatforms` (`dataProvider_unix.go:69`, today `{"Bottlerocket"}`), so the official gatherer reads that file (`:114-131`, path built at `:117`) and ships it as `AWS:Application` | expected yes | this repo (writer) **and** a one-line change to `graviton/go-arm64/ssm-agent/amazon-ssm-agent-haiku-arm64.patch` in Haiku-Graviton + rebuilt `amazon_ssm_agent` on the box |
+| B | native pkgman/hpkg gatherer inside the Go port | yes | Haiku-Graviton port only (more Go; `os/exec` on haiku/arm64 is the port's known-unstable path) |
+| C | `Custom:HaikuPackages` file drop | **no** | this repo only (visible in SSM, ignored by PVRE) |
+| D | haiku-mgmt-agent `PutInventory AWS:Application` | briefly, then overwritten | this repo only; **forbidden** (second uploader) |
+
+On Haiku the port reports `PlatformName = "Haiku"` (port patch, `platform_haiku_details.go`),
+so path A's file is `/var/lib/haiku/inventory/application.json`.
+
+## Open decision (why the output sink is not written yet)
+
+The spec's two preferred output paths (PutInventory of `AWS:Application`, or a
+`Custom:*` file drop) cannot reach the type PVRE reads without a second
+uploader. Path A keeps "the feature generates, the official agent ships", but it
+needs a change outside this repo. Until that is decided, `main.cpp` wires a
+`LogOnlySink` that logs what a cycle would submit and submits nothing.
+
+If path A is chosen, the remaining work here is small: an `ApplicationData`
+mapper (`Name`, `Version`, `Release` = hpkg revision, `Architecture`,
+`Publisher` = vendor/repository, `ApplicationType`, `PackageId` =
+`name-version-revision-arch.hpkg`) and an atomic writer (tmp + rename) for
+`/var/lib/haiku/inventory/application.json`, plus table-driven tests.
+
+## What is built
+
+- `src/pkginv.{h,cpp}`: `pkginv::Source` interface; `HaikuSource` runs
+  `pkgman search --installed-only --all --details` (TextTable with
+  Repository/Name/Version/Arch, `src/bin/pkgman/command_search.cpp:345`) and falls
+  back to `.hpkg` file names in `/boot/system/packages` and
+  `/boot/home/config/packages`. Pure parsers are host-tested.
+- `src/selfscan.{h,cpp}`: `--patch-scan-interval` parsing (`daily` default,
+  `hourly`, `off`, seconds or `Nm`/`Nh`/`Nd`, minimum 300 s); `run_cycle`
+  try-locks `patch::state_mutex()` and skips (retrying in 5 min) while a pushed
+  `AWS-RunPatchBaseline` holds it, releases it before any output I/O; one
+  structured `key=value` log line per cycle (execution id `self-scan-<unix_ts>`,
+  result, source, packages, bytes, next run, detail).
+- `patch::state_mutex()`: `run_baseline` now holds it for the whole operation.
+- `src/main.cpp`: a self-scan thread beside `health_ping`; the startup scan waits
+  for the first successful `UpdateInstanceInformation`.
+
+## Running beside the official amazon-ssm-agent
+
+On the monitor box the official agent is the registered SSM agent. Running the
+haiku-mgmt-agent daemon normally there would double-register the node
+(`UpdateInstanceInformation` from two agents) and compete for MDS messages. So
+the flag `--scan-only` runs **only** the self-scan loop: no
+`UpdateInstanceInformation`, no MDS polling, no MGS control channel, and no
+AWS API call at all with path A (the official agent ships the file). In that
+mode the startup scan runs immediately instead of waiting for a health ping.
+
+## IAM
+
+None new. With path A the official agent uploads with its existing
+`AmazonSSMManagedInstanceCore` permissions (`ssm:PutInventory`).
